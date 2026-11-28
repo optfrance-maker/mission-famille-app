@@ -1,6 +1,10 @@
 <!DOCTYPE html>
 <html lang="fr"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>Mission Famille</title><meta name="robots" content="noindex">
+<script>
+// iPhone / iPad : la version web (adultes) est dans app/ ; on garde l'invitation (?t=…).
+if(/iPhone|iPad|iPod/.test(navigator.userAgent)||(navigator.platform==='MacIntel'&&navigator.maxTouchPoints>1)){location.replace('app/'+location.search);}
+</script>
 <style>
 @font-face{font-family:Bangers;src:url(bangers.ttf)}@font-face{font-family:Fredoka;src:url(fredoka_bold.ttf)}
 *{box-sizing:border-box;margin:0}
