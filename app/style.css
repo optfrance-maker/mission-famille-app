@@ -78,3 +78,4 @@ input[type=text], input[type=tel], input[type=password], textarea { width: 100%;
 #dialogue .actions button { background: none; border: 0; font: inherit; font-weight: 700; color: var(--violet); padding: 8px; cursor: pointer; }
 #dialogue .actions .danger { color: var(--rouge); }
 .slider { width: 100%; accent-color: var(--encre); }
+.bouton.rouge { background: var(--rouge); color: #fff; }

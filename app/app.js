@@ -93,12 +93,16 @@ function message(e) {
   if (e && e.code === 429) return "Trop de créations depuis cette connexion. Réessaie demain.";
   if (m.includes("reserve_au_proprietaire")) return "Seul le propriétaire peut faire ça.";
   if (m.includes("code_invalide")) return "Le code doit faire 4 à 8 chiffres.";
+  if (m.includes("trop_d_appels")) return "Trop d'appels cette heure-ci. Réessaie plus tard.";
+  if (m.includes("trop_d_invitations")) return "Trop d'invitations aujourd'hui. Réessaie demain.";
+  if (m.includes("deja_utilisee")) return "Cette personne a déjà utilisé son lien.";
+  if (m.includes("trop_d_abonnements")) return "Trop de téléphones abonnés aux alertes. Désactive-les sur un ancien téléphone.";
   if (e && e.code === 0) return "Pas de connexion internet.";
   return "Oups, le serveur a refusé. Réessaie.";
 }
 
 // ---------- Navigation ----------
-const V = { ecran: "choix", onglet: "carte", sous: null, etat: null, erreur: null, jeton: null, timer: null, carte: null };
+const V = { avertiIos: (() => { try { return localStorage.getItem("mf_averti_ios") === "1"; } catch (e) { return false; } })(), ecran: "choix", onglet: "carte", sous: null, etat: null, erreur: null, jeton: null, timer: null, carte: null };
 function aller(ecran) { V.ecran = ecran; V.erreur = null; rendre(); }
 function rendre() {
   clearInterval(V.timer); V.timer = null;
@@ -292,13 +296,15 @@ ECRANS.parent = () => {
       .map(([k, i, t]) => `<button data-o="${k}" class="${k === V.onglet ? "actif" : ""}"><span>${i}</span>${t}</button>`).join("")}</nav>`}`;
   if (V.sous) $("#retour").onclick = () => { V.sous = null; rendre(); };
   document.querySelectorAll(".nav button").forEach((b) => b.onclick = () => { V.onglet = b.dataset.o; rendre(); });
+  const encore = () => V.ecran === "parent" && (V.sous || V.onglet) === o; // l'utilisateur n'a pas changé d'onglet entre-temps
   const charger = async () => {
     try {
-      V.etat = await rpc("famille_etat", { p_famille: S.familleId });
-      S.role = V.etat.mon_role; sauver();
-      ONGLETS[o]();
+      const etat = await rpc("famille_etat", { p_famille: S.familleId });
+      V.etat = etat; S.role = etat.mon_role; sauver();
+      if (encore()) ONGLETS[o]();
     } catch (e) {
       if (String(e.message).includes("interdit")) { effacer(); aller("choix"); return; }
+      if (!encore()) return;
       if (V.etat) ONGLETS[o](); else $("#contenu").innerHTML = `<div class="liste"><div class="erreur">${esc(message(e))}</div></div>`;
     }
   };
@@ -331,7 +337,19 @@ ONGLETS.carte = () => {
   const e = V.etat, enfants = e.membres.filter((m) => m.role === "enfant" && m.statut === "actif");
   const attente = e.membres.filter((m) => m.statut === "en_attente").length;
   const admin = e.mon_role === "proprietaire" || e.mon_role === "coadmin";
+  const alarmes = ["proprietaire", "coadmin", "parent"].includes(e.mon_role);
+  const prenomDe = (id) => ((e.membres.find((m) => m.id === id) || {}).prenom) || "Un enfant";
   let cartes = "";
+  (e.alertes_ouvertes || []).forEach((a) => {
+    const qui = esc(prenomDe(a.enfant_id)), rep = a.je_vais_bien_at;
+    cartes += `<div class="carte" style="background:${rep ? "var(--turqc)" : "#FFD6D6"}"><div class="gras">🚨 ${qui} a quitté ${a.zone_nom ? `« ${esc(a.zone_nom)} »` : "un lieu habituel"} à ${heure(ms(a.declenchee_at))}</div>
+      <div class="petit">${rep ? `✅ ${qui} a répondu « Tout va bien » à ${heure(ms(rep))}` : `⏳ Pas encore de réponse de ${qui}`}</div>
+      ${alarmes ? `<button class="lien sombre" data-clore="${a.id}">✔ J'ai vu (retirer l'alerte)</button>` : ""}</div>`;
+  });
+  if (alarmes && !pushActif() && pushPossible()) cartes += `<div class="carte cliquable" id="vers-alarmes" style="background:var(--jaune)">🔔 Recevoir les alertes sur ce téléphone ›</div>`;
+  if (alarmes && estIOS() && pushActif() && !V.avertiIos) cartes += `<div class="carte" id="averti-ios" style="background:#FFE08A"><div class="gras">⚠️ iPhone en silencieux = alerte sans sonnerie</div>
+    <div class="petit">C'est une limite d'Apple. La nuit, garde le son activé, ou qu'au moins un adulte reçoive les alarmes sur un téléphone Android (il sonne même en silencieux).</div>
+    <button class="lien sombre" id="ok-ios">J'ai compris</button></div>`;
   if (admin && attente) cartes += `<div class="carte cliquable" id="vers-famille" style="background:var(--jaune)">🔔 ${attente} demande(s) pour rejoindre la famille ›</div>`;
   if (!enfants.length) cartes += `<div class="carte">Aucun enfant pour l'instant. Onglet Famille → Inviter.</div>`;
   enfants.forEach((m, i) => {
@@ -342,14 +360,117 @@ ONGLETS.carte = () => {
       <img src="${herosImg(m.avatar_url)}" alt=""><div class="grand"><div class="gras">${esc(m.prenom)}</div>
       <div class="petit">${p ? `${esc(lieu)} · ${ilYa(t)}` : "Pas encore de position"}</div>
       ${vieux ? '<div class="alerte-rouge">⚠️ Pas de nouvelles depuis plus de 10 min</div>' : ""}</div>
-      ${p && p.batterie != null ? `<div class="gras">🔋 ${p.batterie} %</div>` : ""}</div></div>`;
+      ${p && p.batterie != null ? `<div class="gras">🔋 ${p.batterie} %</div>` : ""}</div>
+      ${alarmes ? `<div id="appel-${m.id}">${blocAppel(m)}</div>` : ""}</div>`;
   });
   $("#contenu").innerHTML = `<div class="carte-map" id="map"></div><div class="liste">${cartes}</div>`;
   if ($("#vers-famille")) $("#vers-famille").onclick = () => { V.onglet = "famille"; rendre(); };
+  if ($("#vers-alarmes")) $("#vers-alarmes").onclick = () => activerPush();
+  if ($("#ok-ios")) $("#ok-ios").onclick = () => { V.avertiIos = true; try { localStorage.setItem("mf_averti_ios", "1"); } catch (e) {} $("#averti-ios").remove(); };
+  document.querySelectorAll("[data-clore]").forEach((b) => b.onclick = async () => {
+    try { await rpc("famille_clore_alerte", { p_alerte: b.dataset.clore }); } catch (er) { toast(message(er)); }
+    V.etat = await rpc("famille_etat", { p_famille: S.familleId }).catch(() => V.etat); rendre();
+  });
+  brancherAppels(enfants);
   if (V.carte) V.carte.remove();
   V.carte = nouvelleCarte($("#map"));
   dessiner(V.carte, enfants.map((m) => { const p = e.positions.find((x) => x.enfant_id === m.id); return p && { lat: p.lat, lng: p.lng, avatar: m.avatar_url, prenom: m.prenom }; }).filter(Boolean), e.zones);
 };
+// ---------- 📇 Fiches par personne (invitations suivies) ----------
+const ETATS_FICHE = { envoyee: "⏳ Lien envoyé", en_attente: "🙋 A rejoint : à accepter", actif: "✅ Dans la famille", retire: "Retiré", expiree: "⌛ Lien expiré", annulee: "✕ Annulée", rejoint: "A rejoint" };
+async function afficherFiches() {
+  let f = [];
+  try { f = await rpc("famille_fiches", { p_famille: S.familleId }); } catch (e) { return; }
+  const el = $("#fiches"); if (!el || !f.length) return;
+  const utiles = f.filter((x) => x.etat !== "annulee");
+  el.innerHTML = `<div class="gras" style="margin-top:14px">📇 Fiches d'invitation</div>` + utiles.map((x) => `<div class="carte ligne"><div class="grand">
+    <div class="gras">${esc(x.prenom)} · ${ROLES[x.role] || ""}</div><div class="petit">${ETATS_FICHE[x.etat] || x.etat}${x.etat === "envoyee" ? ` · encore ${Math.max(1, Math.round((ms(x.expire_at) - Date.now()) / 3600000))} h` : ""}</div></div>
+    ${x.etat === "envoyee" || x.etat === "expiree" ? `<button class="puce" data-renvoyer="${x.id}">↻ Renvoyer</button>` : ""}
+    ${x.etat === "envoyee" ? `<button class="puce" data-annuler="${x.id}" aria-label="Annuler">✕</button>` : ""}</div>`).join("");
+  el.querySelectorAll("[data-renvoyer]").forEach((b) => b.onclick = async () => {
+    const x = f.find((y) => y.id === b.dataset.renvoyer);
+    try { const j = await rpc("famille_renouveler_fiche", { p_invitation: x.id }); V.invit = { role: x.role, jeton: j, prenom: x.prenom }; V.sous = "inviter"; rendre(); }
+    catch (er) { toast(message(er)); }
+  });
+  el.querySelectorAll("[data-annuler]").forEach((b) => b.onclick = () => dialogue(`<h3>Annuler cette invitation ?</h3><p>Le lien envoyé ne marchera plus.</p>`,
+    [{ texte: "Non" }, { texte: "Annuler l'invitation", danger: true, action: async () => { try { await rpc("famille_annuler_fiche", { p_invitation: b.dataset.annuler }); } catch (er) { toast(message(er)); } afficherFiches(); } }]));
+}
+
+// ---------- 🦸 Appel des Héros ----------
+function blocAppel(m) {
+  const ap = ((V.etat && V.etat.appels) || []).find((a) => a.enfant_id === m.id);
+  let etat = "";
+  if (ap && ap.ouvert && !ap.recu_at) etat = `<div class="gras">📡 Appel des Héros envoyé…</div>`;
+  else if (ap && ap.ouvert) etat = `<div class="gras" style="color:var(--rouge)">🔊 Ça sonne chez ${esc(m.prenom)} (depuis ${heure(ms(ap.recu_at))})</div>`;
+  else if (ap && ap.je_vais_bien_at) etat = `<div class="gras">✅ ${esc(m.prenom)} va bien (${heure(ms(ap.je_vais_bien_at))})</div>`;
+  const bouton = ap && ap.ouvert
+    ? `<button class="bouton blanc" data-arreter="${ap.id}">⏹ ARRÊTER L'APPEL</button>`
+    : `<button class="bouton rouge" data-appeler="${m.id}">🦸 APPEL DES HÉROS</button>`;
+  return `<div style="margin-top:10px">${etat}${bouton}</div>`;
+}
+function brancherAppels(enfants, suivre = true) {
+  document.querySelectorAll("[data-appeler]").forEach((b) => b.onclick = () => {
+    const m = enfants.find((x) => x.id === b.dataset.appeler);
+    dialogue(`<h3>🦸 Appel des Héros</h3><p>Faire sonner le téléphone de ${esc(m.prenom)} ? Il sonnera fort, même en silencieux, avec la lampe qui clignote, jusqu'à ce que ${esc(m.prenom)} appuie sur « Je vais bien » (15 min maximum). Sa position sera envoyée toutes les 10 secondes.</p>`,
+      [{ texte: "Annuler" }, { texte: "Faire sonner", danger: true, action: async () => {
+        try { await rpc("famille_appel_heros", { p_enfant: m.id }); } catch (er) { toast(message(er)); }
+        suivreAppels(enfants);
+      } }]);
+  });
+  document.querySelectorAll("[data-arreter]").forEach((b) => b.onclick = async () => {
+    try { await rpc("famille_appel_arreter", { p_appel: b.dataset.arreter }); } catch (er) { toast(message(er)); }
+    suivreAppels(enfants);
+  });
+  if (suivre && ((V.etat && V.etat.appels) || []).some((a) => a.ouvert)) suivreAppels(enfants);
+}
+/** Pendant un appel : état relu toutes les 3 s, seuls les blocs d'appel changent (la carte ne bouge pas). */
+function suivreAppels(enfants) {
+  clearTimeout(V.suiviAppels);
+  const tour = async () => {
+    if (V.ecran !== "parent" || V.onglet !== "carte" || V.sous) return;
+    try { V.etat = await rpc("famille_etat", { p_famille: S.familleId }); } catch (e) { /* on réessaie */ }
+    enfants.forEach((m) => { const el = document.getElementById("appel-" + m.id); if (el) el.innerHTML = blocAppel(m); });
+    brancherAppels(enfants, false);
+    if ((V.etat.appels || []).some((a) => a.ouvert)) V.suiviAppels = setTimeout(tour, 3000);
+  };
+  tour();
+}
+// ---------- Notifications (alertes de sortie, « Je vais bien ») ----------
+const pushPossible = () => "serviceWorker" in navigator && "PushManager" in window && "Notification" in window;
+const clePush = () => "mf_push_" + (S.familleId || "");
+const pushActif = () => { try { return localStorage.getItem(clePush()) === "1" && Notification.permission === "granted"; } catch (e) { return false; } };
+/** Déconnexion / suppression : ce téléphone ne reçoit plus les alertes de cette famille. */
+async function desabonnerPush() {
+  try {
+    localStorage.removeItem(clePush());
+    const reg = "serviceWorker" in navigator ? await navigator.serviceWorker.getRegistration() : null;
+    const abo = reg && await reg.pushManager.getSubscription();
+    if (abo) await rpc("famille_desabonner_push_famille", { p_endpoint: abo.endpoint, p_famille: S.familleId });
+  } catch (e) { /* hors ligne : l'abonnement sera ignoré une fois le membre retiré */ }
+}
+function base64VersOctets(b64) {
+  const p = "=".repeat((4 - (b64.length % 4)) % 4), s = atob((b64 + p).replace(/-/g, "+").replace(/_/g, "/"));
+  return Uint8Array.from(s, (c) => c.charCodeAt(0));
+}
+async function activerPush() {
+  if (estIOS() && !estInstallee()) { dialogue(`<h3>🔔 Alertes sur iPhone</h3><p>Apple n'envoie les alertes qu'à l'appli installée sur l'écran d'accueil. Installe-la (bandeau en bas), puis ouvre-la depuis l'icône et réappuie ici.</p>`, [{ texte: "OK" }]); return; }
+  if (!pushPossible()) { toast("Ce navigateur ne reçoit pas les alertes"); return; }
+  try {
+    const ok = await Notification.requestPermission();
+    if (ok !== "granted") { toast("Alertes refusées dans les réglages"); return; }
+    const reg = await navigator.serviceWorker.register("sw.js");
+    await navigator.serviceWorker.ready;
+    const cle = await rpc("famille_cle_push_publique", {});
+    let abo = await reg.pushManager.getSubscription();
+    if (!abo) abo = await reg.pushManager.subscribe({ userVisibleOnly: true, applicationServerKey: base64VersOctets(cle) });
+    const j = abo.toJSON();
+    await rpc("famille_abonner_push", { p_famille: S.familleId, p_endpoint: j.endpoint, p_p256dh: j.keys.p256dh, p_auth: j.keys.auth });
+    try { localStorage.setItem(clePush(), "1"); } catch (e) {}
+    dialogue(`<h3>✅ Alertes activées</h3><p>Ce téléphone recevra les alertes de sortie de lieu et les réponses des enfants.</p>${estIOS() ? '<p class="petit">Sur iPhone, en mode silencieux, l\'alerte s\'affiche sans sonnerie forte (limite d\'Apple).</p>' : ""}`, [{ texte: "OK" }]);
+    rendre();
+  } catch (e) { toast("Impossible d'activer les alertes"); }
+}
+
 ONGLETS.journee = () => {
   const e = V.etat, enfants = e.membres.filter((m) => m.role === "enfant" && m.statut === "actif");
   if (!V.choixEnfant || !enfants.find((m) => m.id === V.choixEnfant)) V.choixEnfant = enfants[0] && enfants[0].id;
@@ -364,7 +485,9 @@ ONGLETS.journee = () => {
   V.carte = nouvelleCarte($("#map"));
   if (!V.choixEnfant) { $("#lignes").innerHTML = ""; dessiner(V.carte, [], e.zones); return; }
   const d = new Date(Date.now() - V.jour * 86400000).toLocaleDateString("en-CA", { timeZone: "Europe/Paris" });
+  const zoneLignes = $("#lignes"), carteJour = V.carte; // si on change d'onglet pendant le chargement, on ne touche plus à rien
   rpc("famille_historique", { p_enfant: V.choixEnfant, p_jour: d }).then((pts) => {
+    if (!zoneLignes.isConnected || V.carte !== carteJour) return;
     pts = (pts || []).map((p) => ({ ...p, t: ms(p.at) }));
     const m = enfants.find((x) => x.id === V.choixEnfant);
     const dernier = pts[pts.length - 1];
@@ -378,17 +501,46 @@ ONGLETS.journee = () => {
       avant = z;
     });
     $("#lignes").innerHTML = lignes.map(([t, x]) => `<div class="carte ligne" style="padding:8px 12px;margin:8px 0"><b style="width:52px">${heure(t)}</b><span>${esc(x)}</span></div>`).join("");
-  }).catch((er) => { $("#lignes").innerHTML = `<div class="erreur">${esc(message(er))}</div>`; });
+  }).catch((er) => { if (zoneLignes.isConnected) zoneLignes.innerHTML = `<div class="erreur">${esc(message(er))}</div>`; });
 };
 ONGLETS.lieux = () => {
   const e = V.etat, admin = e.mon_role === "proprietaire" || e.mon_role === "coadmin";
   const prenom = (id) => ((e.membres.find((m) => m.id === id) || {}).prenom) || "tous les enfants";
-  $("#contenu").innerHTML = `<div class="liste">${e.zones.length ? "" : '<div class="carte">Aucun lieu pour l\'instant. Ajoute l\'école, le sport, la maison…</div>'}
-    ${e.zones.map((z) => `<div class="carte ligne" style="${z.statut === "observation" ? "background:#FFE08A" : ""}"><div class="grand"><div class="gras">${esc(z.nom)}</div>
+  const propose = (z) => z.source === "apprise" && z.statut === "observation";
+  const proposes = e.zones.filter(propose), connus = e.zones.filter((z) => !propose(z));
+  $("#contenu").innerHTML = `<div class="liste">
+    ${proposes.length ? '<div class="gras">💡 Lieux appris tout seuls (proposés)</div>' : ""}
+    ${proposes.map((z) => `<div class="carte ${admin ? "cliquable" : ""}" ${admin ? `data-propose="${z.id}"` : ""} style="background:#FFE08A"><div class="gras">${esc(z.nom)}</div>
+      <div class="petit">${esc(z.enfant_id ? prenom(z.enfant_id) : "Les enfants")} y passe du temps : ≈ ${Math.max(1, Math.round(z.apprise_heures || 0))} h sur ${z.apprise_jours || 0} jours (14 derniers jours)</div>
+      ${admin ? '<div class="petit gras">Appuie pour le voir, le nommer et activer l\'alarme ›</div>' : ""}</div>`).join("")}
+    ${connus.length ? "" : '<div class="carte">Aucun lieu pour l\'instant. Ajoute l\'école, le sport, la maison…</div>'}
+    ${connus.map((z) => `<div class="carte ligne" style="${z.statut === "observation" ? "background:#FFE08A" : ""}"><div class="grand"><div class="gras">${esc(z.nom)}</div>
       <div class="petit">${z.source === "manuelle" ? "Ajouté par un adulte" : "Appris tout seul"} · pour ${esc(z.enfant_id ? prenom(z.enfant_id) : "tous les enfants")} · ${Math.round(z.rayon_m)} m · ${z.statut === "observation" ? "en observation" : "alarme active"}</div></div>
       ${admin ? `<button class="puce" data-z="${z.id}" aria-label="Retirer">🗑</button>` : ""}</div>`).join("")}
-    ${admin ? '<button class="bouton" id="ajouter">➕ AJOUTER UNE BASE (ADRESSE)</button>' : ""}</div>`;
+    ${admin ? '<button class="bouton" id="ajouter">➕ AJOUTER UNE BASE (ADRESSE)</button>' : ""}
+    <p class="petit centre">Mission Famille observe les trajets pendant 14 jours, puis propose ici les lieux fréquents. Rien ne sonne tant qu'un adulte ne les a pas activés.</p></div>`;
   if ($("#ajouter")) $("#ajouter").onclick = () => { V.sous = "ajouter"; rendre(); };
+  document.querySelectorAll("[data-propose]").forEach((b) => b.onclick = () => {
+    const z = e.zones.find((x) => x.id === b.dataset.propose);
+    V.iconeLieu = "🏠";
+    dialogue(`<h3>Lieu proposé</h3><div id="mini-carte" style="height:180px;border-radius:12px;border:3px solid var(--encre);margin:8px 0"></div>
+      <p class="petit">Quel est ce lieu ?</p><div id="icones-lieu">${["🏠", "🏫", "🏀", "⚽", "🏊", "👵", "⭐"].map((i) => `<button class="puce" data-ic="${i}">${i}</button>`).join("")}</div>
+      <input id="nom-lieu" type="text" maxlength="30" placeholder="Ex. : Maison, École, Mamie" style="margin-top:8px">
+      <p class="petit">Ignoré, il ne sera plus proposé.</p>`,
+      [{ texte: "Ignorer", danger: true, action: async () => { try { await rpc("famille_changer_zone", { p_zone: z.id, p_statut: "desactivee" }); } catch (er) { toast(message(er)); } rendre(); } },
+       { texte: "Annuler" },
+       { texte: "Activer l'alarme", action: async () => {
+         const nom = (V.nomLieu || "").trim(); if (!nom) { toast("Donne un nom au lieu"); return; }
+         try { await rpc("famille_activer_lieu", { p_zone: z.id, p_nom: V.iconeLieu + " " + nom }); } catch (er) { toast(message(er)); } rendre(); } }]);
+    V.nomLieu = "";
+    $("#nom-lieu").oninput = (ev) => { V.nomLieu = ev.target.value; };
+    document.querySelectorAll("[data-ic]").forEach((x) => x.onclick = () => {
+      V.iconeLieu = x.dataset.ic; document.querySelectorAll("[data-ic]").forEach((y) => y.style.background = y === x ? "var(--jaune)" : "");
+    });
+    const mc = L.map($("#mini-carte"), { zoomControl: false, attributionControl: false }).setView([z.lat, z.lng], 16);
+    L.tileLayer("https://tile.openstreetmap.org/{z}/{x}/{y}.png", { maxZoom: 19 }).addTo(mc);
+    L.circle([z.lat, z.lng], { radius: z.rayon_m, color: "#1B1B3A", weight: 3, fillColor: "#FFD23F", fillOpacity: .35 }).addTo(mc);
+  });
   document.querySelectorAll("[data-z]").forEach((b) => b.onclick = () => {
     const z = e.zones.find((x) => x.id === b.dataset.z);
     dialogue(`<h3>Retirer « ${esc(z.nom)} » ?</h3><p>Il n'y aura plus d'alarme pour ce lieu.</p>`, [{ texte: "Annuler" },
@@ -452,7 +604,8 @@ ONGLETS.famille = () => {
       return `<div class="carte ligne ${modif ? "cliquable" : ""}" ${modif ? `data-m="${m.id}"` : ""} style="${m.role === "enfant" ? "background:var(--turqc)" : ""}">
       ${m.role === "enfant" ? `<img src="${herosImg(m.avatar_url)}" alt="">` : `<span style="font-size:28px">${icone[m.role]}</span>`}
       <div class="grand"><div class="gras">${esc(m.prenom)}${moi ? " (toi)" : ""}</div><div class="petit">${ROLES[m.role]}</div></div>${modif ? "<b>›</b>" : ""}</div>`; }).join("")}
-    ${admin ? '<button class="bouton" id="inviter">➕ INVITER QUELQU\'UN</button><div class="carte cliquable centre" id="code">🔒 Code parent (pour arrêter le partage)</div>' : ""}
+    ${admin ? '<button class="bouton" id="inviter">➕ INVITER QUELQU\'UN</button><div id="fiches"></div><div class="carte cliquable centre" id="code">🔒 Code parent (pour arrêter le partage)</div>' : ""}
+    ${["proprietaire", "coadmin", "parent"].includes(e.mon_role) && pushPossible() ? `<div class="carte cliquable centre" id="alertes-push">${pushActif() ? "🔔 Alertes activées sur ce téléphone ✔" : "🔔 Recevoir les alertes sur ce téléphone"}</div>` : ""}
     <div class="carte cliquable centre" id="secours">🆘 Mon code de secours (si je perds mon téléphone)</div>
     ${proprio ? '<button class="lien rouge" id="supprimer">🗑 Supprimer la famille</button>' : ""}
     <button class="lien sombre" id="deco">Se déconnecter de ce téléphone</button>
@@ -469,6 +622,8 @@ ONGLETS.famille = () => {
       { texte: "Fermer" }]);
   });
   if ($("#inviter")) $("#inviter").onclick = () => { V.sous = "inviter"; V.invit = null; rendre(); };
+  if ($("#alertes-push")) $("#alertes-push").onclick = () => activerPush();
+  if ($("#fiches")) afficherFiches();
   if ($("#code")) $("#code").onclick = () => {
     dialogue(`<h3>Code parent</h3><p class="petit">4 à 8 chiffres. Les enfants en auront besoin pour arrêter le partage : ne le leur donne pas.</p><input id="nouveau-code" type="password" inputmode="numeric" maxlength="8">`,
       [{ texte: "Annuler" }, { texte: "Enregistrer", action: () => { const c = ($("#nouveau-code") || {}).value || V.codeTape; agir(() => rpc("famille_definir_code", { p_famille: S.familleId, p_code: c })); } }]);
@@ -477,47 +632,55 @@ ONGLETS.famille = () => {
   $("#secours").onclick = () => dialogue(`<h3>Code de secours</h3><p>Garde ce code en lieu sûr. Avec lui, tu retrouves ton accès sur un nouveau téléphone. Ne le partage avec personne.</p>`,
     [{ texte: "Fermer" }, { texte: "Copier le code", action: () => copier(codeSecours()) }]);
   if ($("#supprimer")) $("#supprimer").onclick = () => dialogue(`<h3>Supprimer la famille ?</h3><p>Plus personne n'aura accès : enfants, parents, proches. Les positions et les lieux seront effacés. C'est définitif.</p>`,
-    [{ texte: "Annuler" }, { texte: "Supprimer définitivement", danger: true, action: async () => { try { await rpc("famille_supprimer", { p_famille: S.familleId }); const a = S.appareil; effacer(); S.appareil = a; sauver(); aller("choix"); } catch (er) { toast(message(er)); } } }]);
+    [{ texte: "Annuler" }, { texte: "Supprimer définitivement", danger: true, action: async () => { try { await desabonnerPush(); await rpc("famille_supprimer", { p_famille: S.familleId }); const a = S.appareil; effacer(); S.appareil = a; sauver(); aller("choix"); } catch (er) { toast(message(er)); } } }]);
   $("#deco").onclick = () => dialogue(`<h3>Se déconnecter ?</h3><p>Pour revenir, il te faudra ton code de secours.</p>`,
-    [{ texte: "Annuler" }, { texte: "Copier mon code d'abord", action: () => copier(codeSecours()) }, { texte: "Se déconnecter", danger: true, action: () => { const a = S.appareil; effacer(); S.appareil = a; sauver(); aller("choix"); } }]);
+    [{ texte: "Annuler" }, { texte: "Copier mon code d'abord", action: () => copier(codeSecours()) }, { texte: "Se déconnecter", danger: true, action: async () => { await desabonnerPush(); const a = S.appareil; effacer(); S.appareil = a; sauver(); aller("choix"); } }]);
 };
 ONGLETS.inviter = () => {
-  const I = V.invit = V.invit || { role: "enfant", jeton: null };
+  const I = V.invit = V.invit || { role: "enfant", jeton: null, prenom: "" };
   const desc = { enfant: "Son téléphone (Android) partagera sa position.", parent: "Voit tout et recevra les alarmes.", proche: "Voit les positions, sans alarmes ni réglages." };
   let bas = "";
-  if (!I.jeton) bas = '<button class="bouton" id="creer">CRÉER LE LIEN D\'INVITATION</button>';
+  if (!I.jeton) bas = `<input id="prenom-fiche" type="text" maxlength="40" placeholder="Son prénom (ex. : Léo, Mamie)" value="${esc(I.prenom)}">
+    <button class="bouton" id="creer">📇 CRÉER SA FICHE ET LE LIEN</button>`;
   else {
     const lien = LIEN_INVIT(I.jeton);
     const qr = qrcode(0, "M"); qr.addData(lien); qr.make();
-    bas = `<div class="qr">${qr.createSvgTag({ cellSize: 4, margin: 1, scalable: true })}</div>
+    bas = `<p class="gras">Fiche de ${esc(I.prenom)} (${ROLES[I.role]})</p><div class="qr">${qr.createSvgTag({ cellSize: 4, margin: 1, scalable: true })}</div>
       <p class="centre petit">Fais scanner ce code avec l'appareil photo de son téléphone</p><p class="centre petit">ou</p>
-      <button class="bouton" id="envoyer">📤 ENVOYER LE LIEN</button><button class="lien sombre" id="copier-lien">Copier le lien</button>
-      <p class="centre petit">⏱ Valable 48 h · une seule utilisation · tu devras accepter la personne</p>`;
+      <button class="bouton" id="whatsapp" style="background:#25D366;color:#fff">💬 ENVOYER SUR WHATSAPP</button>
+      <button class="bouton blanc" id="envoyer">📤 AUTRE APPLICATION</button><button class="lien sombre" id="copier-lien">Copier le lien</button>
+      <p class="centre petit">⏱ Valable 48 h · une seule utilisation · tu devras accepter la personne · suivi dans Famille → Fiches</p>`;
   }
   $("#contenu").innerHTML = `<div class="liste centre"><p class="gras">Qui invites-tu ?</p>
     <div class="puces" style="justify-content:center">${[["enfant", "🦸 Enfant"], ["parent", "👩 Parent"], ["proche", "👥 Proche"]].map(([r, t]) => `<button class="puce ${I.role === r ? "choisie" : ""}" data-r="${r}">${t}</button>`).join("")}</div>
     <p class="petit">${desc[I.role]}</p>${bas}<div id="msg"></div></div>`;
   document.querySelectorAll("[data-r]").forEach((b) => b.onclick = () => { I.role = b.dataset.r; I.jeton = null; ONGLETS.inviter(); });
+  if ($("#prenom-fiche")) $("#prenom-fiche").oninput = (ev) => { I.prenom = ev.target.value; };
   if ($("#creer")) $("#creer").onclick = async () => {
+    const prenom = (I.prenom || "").trim();
+    if (!prenom) { $("#msg").innerHTML = '<div class="erreur">Écris son prénom.</div>'; return; }
     $("#creer").disabled = true;
-    try { I.jeton = await rpc("famille_creer_invitation", { p_famille: S.familleId, p_role: I.role }); ONGLETS.inviter(); }
+    try { I.jeton = await rpc("famille_creer_fiche", { p_famille: S.familleId, p_role: I.role, p_prenom: prenom }); ONGLETS.inviter(); }
     catch (er) { $("#msg").innerHTML = `<div class="erreur">${esc(message(er))}</div>`; $("#creer").disabled = false; }
   };
   if ($("#envoyer")) {
     const lien = LIEN_INVIT(I.jeton);
-    const texte = `Rejoins « Mission Famille » 🛡️\nTouche ce lien, installe l'appli, puis ouvre ton invitation :\n${lien}`;
+    const texte = `${I.prenom ? I.prenom + ", rejoins" : "Rejoins"} « Mission Famille » 🛡️\nTouche ce lien, installe l'appli, puis ouvre ton invitation :\n${lien}`;
+    // WhatsApp : on choisit le contact dans WhatsApp ; aucun numéro n'est envoyé à notre serveur
+    $("#whatsapp").onclick = () => { window.location.href = "https://wa.me/?text=" + encodeURIComponent(texte); };
     $("#envoyer").onclick = () => { if (navigator.share) navigator.share({ text: texte }).catch(() => {}); else copier(texte); };
     $("#copier-lien").onclick = () => copier(lien);
   }
 };
 
-const POLITIQUE = `Mission Famille permet aux membres d'une même famille de voir la position des enfants de cette famille, et de recevoir une alarme quand un enfant sort de ses lieux habituels.
-Données : prénom et rôle des membres ; pour les enfants uniquement, position, batterie et heure, environ une fois par minute ; lieux habituels et alertes. L'appli ne lit ni messages, ni photos, ni appels, ni contacts.
+
+const POLITIQUE = `Mission Famille permet aux membres d'une même famille de voir la position des enfants de cette famille, de recevoir une alarme quand un enfant sort de ses lieux habituels, et de faire sonner le téléphone d'un enfant (« Appel des Héros »).
+Données : prénom et rôle des membres ; pour les enfants uniquement, position, batterie et heure, environ une fois par minute (toutes les 10 secondes pendant un Appel des Héros, 15 min au plus) ; lieux habituels, lieux fréquents proposés après 14 jours (jamais activés sans un adulte), alertes et appels ; adresse technique de notification des adultes qui l'activent ; prénom des personnes invitées. L'appli ne lit ni messages, ni photos, ni appels, ni carnet d'adresses.
 Seuls les membres acceptés par un administrateur de la famille voient ses données. Aucune donnée vendue, aucune publicité.
-Positions conservées 30 jours. Hébergement : Supabase, Union européenne.
+Positions conservées 30 jours, alertes et appels 90 jours. Hébergement : Supabase, Union européenne.
 Inscription d'un enfant uniquement par invitation d'un adulte de la famille, avec l'accord des titulaires de l'autorité parentale.
 Droits d'accès, rectification, effacement : contactez le responsable [à compléter].
-(Brouillon du 25/11/2026, à faire relire.)`;
+(Brouillon du 04/12/2026, à faire relire.)`;
 
 // ---------- Démarrage ----------
 (function demarrer() {
